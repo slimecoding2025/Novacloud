@@ -22,6 +22,13 @@ class FakeDocker:
         self.networks: dict[str, bool] = {}   # name -> managed
         self.overlap = False
         self.calls: list[tuple] = []
+        self.jumps = 0
+        self.dns: dict[str, list[str]] = {}
+        self.chains: dict[str, list[str]] = {}
+        self.labels: dict[str, str] = {}
+
+    def deleted_ok(self) -> bool:
+        return True
 
     def __call__(self, *args):
         self.calls.append(args)
@@ -35,12 +42,19 @@ class FakeDocker:
         if cmd == "network":
             sub, name = args[1], args[-1]
             if sub == "inspect":
+                if name in self.networks and any("egress_allow" in a for a in args):
+                    return ok(self.labels.get(name, ""))
                 if name in self.networks and any("IPAM" in a for a in args):
                     return ok("10.0.1.0/24")
                 if name in self.networks:
                     return ok("true" if self.networks[name] else "")
                 return ok("") if name in self.unmanaged else bad
+            if sub == "ls":
+                return ok("\n".join(n for n in self.networks if n in self.labels))
             if sub == "create":
+                for i, a in enumerate(args):
+                    if a == "--label" and args[i + 1].startswith("novacloud.egress_allow="):
+                        self.labels[name] = args[i + 1].split("=", 1)[1]
                 if self.overlap:
                     return subprocess.CompletedProcess(args, 1, "", "Pool overlaps with other one on this address space")
                 self.networks[name] = True
@@ -48,13 +62,40 @@ class FakeDocker:
             if sub == "rm":
                 self.networks.pop(name, None)
                 return ok()
-        if cmd == "run" and "--rm" in args:  # firewall helper container; `-C` (rule check) says "absent" first
-            inserted = sum(1 for c in self.calls if c[0] == "run" and "-I" in c)
-            deleted = sum(1 for c in self.calls if c[0] == "run" and "-D" in c)
-            if "-C" in args:
-                return bad if not inserted else ok()
-            if "-D" in args:  # like iptables: succeeds once per inserted jump, then "rule does not exist"
-                return ok() if deleted <= inserted else bad
+        if cmd == "run" and "--rm" in args and "python" in args:  # DNS helper: prints the A records, fails if none
+            ips = self.dns.get(args[-1])
+            return ok("\n".join(ips)) if ips else bad
+        if cmd == "run" and "--rm" in args:  # firewall helper container: a tiny iptables model
+            t = list(args[args.index("iptables") + 3:])
+            op, chain = t[0], (t[1] if len(t) > 1 else "")
+            dest = t[t.index("-d") + 1] if "-d" in t and chain != "DOCKER-USER" else None
+            if chain == "DOCKER-USER":
+                if op == "-I":
+                    self.jumps += 1
+                    return ok()
+                if op == "-C":
+                    return ok() if self.jumps else bad
+                if op == "-D":
+                    self.jumps -= 1 if self.jumps else 0
+                    return ok() if self.jumps >= 0 and self.calls and self.deleted_ok() else bad
+            if op == "-N":
+                if chain in self.chains:
+                    return bad
+                self.chains[chain] = []
+            elif op == "-F":
+                self.chains[chain] = []
+            elif op == "-X":
+                self.chains.pop(chain, None)
+            elif op in ("-A", "-I") and dest and t[-1] == "RETURN":
+                self.chains.setdefault(chain, []).append(dest)
+            elif op == "-D" and dest:
+                if dest not in self.chains.get(chain, []):
+                    return bad
+                self.chains[chain].remove(dest)
+            elif op == "-S":
+                if chain not in self.chains:
+                    return bad
+                return ok("\n".join([f"-N {chain}"] + [f"-A {chain} -d {d} -j RETURN" for d in self.chains[chain]] + [f"-A {chain} -j DROP"]))
             return ok()
         if cmd == "run":
             self.running[args[args.index("--name") + 1]] = True
@@ -207,3 +248,33 @@ def test_allowlist_is_validated_and_needs_egress(runner, monkeypatch):
         assert call("POST", "/v1/networks", dict(base, egress=True, egress_allow=allow))[0] == 400
     assert call("POST", "/v1/networks", dict(base, egress=False, egress_allow=["8.8.8.0/24"]))[0] == 400
     assert not [c for c in fake.calls if c[:2] == ("network", "create")]
+
+
+def test_hostname_allowlist_resolves_filters_and_refreshes(runner, monkeypatch):
+    monkeypatch.setattr(server, "FIREWALL_IMAGE", "novacloud-runner:local")
+    call, fake = runner
+    answers = fake.dns
+    answers["api.example.com"] = ["93.184.216.34", "10.0.0.5", "169.254.169.254", "127.0.0.1"]
+    body = {"subnet_id": SUB, "cidr": "10.0.1.0/24", "gateway": "10.0.1.1", "egress": True,
+            "egress_allow": ["API.example.com.", "1.1.1.1/32"]}
+    assert call("POST", "/v1/networks", body)[0] == 200
+    ch = "NOVA-" + SUB.replace("-", "")[:20]
+    assert sorted(fake.chains[ch]) == ["1.1.1.1/32", "93.184.216.34/32"]  # private/metadata/loopback answers dropped
+    assert fake.labels[f"novacloud-net-{SUB}"] == '["api.example.com","1.1.1.1/32"]'
+    answers["api.example.com"] = ["93.184.216.99"]  # the service moved
+    assert server.refresh_dns_rules() == 1
+    assert sorted(fake.chains[ch]) == ["1.1.1.1/32", "93.184.216.99/32"]
+    answers.pop("api.example.com")  # resolver failure: keep the last known rules instead of dropping everything
+    assert server.refresh_dns_rules() == 0
+    assert sorted(fake.chains[ch]) == ["1.1.1.1/32", "93.184.216.99/32"]
+    bad = dict(body, subnet_id="b" * 8 + SUB[8:], egress_allow=["nope.example.org"])
+    assert call("POST", "/v1/networks", bad)[0] == 400
+
+
+def test_host_names_are_validated():
+    from novacloud.core.netpolicy import validate_egress_allow
+    assert validate_egress_allow(["Example.COM.", "1.1.1.1/32", "example.com"]) == ["example.com", "1.1.1.1/32"]
+    for bad in (["localhost"], ["a_b.example.com"], ["*.example.com"], ["1.2.3"], ["http://x.com"], ["x.com/path"],
+                ["169.254.169.254"], ["10.0.0.1/8"], ["-a.example.com"]):
+        with pytest.raises(ValueError):
+            validate_egress_allow(bad)

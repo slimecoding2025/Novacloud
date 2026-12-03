@@ -3,13 +3,15 @@
 Run:  RUNNER_TOKEN=... python -m novacloud.runner.server
 """
 import hmac
+import ipaddress
 import json
 import os
 import re
 import subprocess
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from novacloud.core.netpolicy import validate_egress_allow
+from novacloud.core.netpolicy import forbidden_address, split_allow, validate_egress_allow
 from novacloud.runner import firewall
 from novacloud.runner.spec import build_network_args, build_run_args, container_name, network_name, validate_net_ref, validate_ref
 
@@ -42,6 +44,78 @@ def network_managed(name: str) -> bool | None:
     if p.returncode != 0:
         return None
     return p.stdout.strip() == "true"
+
+
+RESOLVER_CODE = ("import socket,sys\n"
+                 "for i in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM): print(i[4][0])")
+
+
+def resolve_host(name: str) -> list[str]:
+    """IPv4 A records of `name` as /32 CIDRs. The runner itself sits on an internal network without DNS, so the lookup
+    runs in a short-lived helper container (the runner image, default bridge, no capabilities, read-only).
+    Answers pointing at the host, link-local/metadata, multicast or any private range are dropped: a hostile or
+    rebinding DNS answer must never open internal addresses."""
+    if not FIREWALL_IMAGE or not validate_egress_allow([name]) == [name]:
+        return []
+    p = docker("run", "--rm", "--network", "bridge", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+               "--user", "65534", "--memory", "64m", "--pids-limit", "32", "--label", "novacloud.helper=true",
+               FIREWALL_IMAGE, "python", "-c", RESOLVER_CODE, name)
+    out: list[str] = []
+    for line in p.stdout.split() if p.returncode == 0 else []:
+        try:
+            a = ipaddress.IPv4Address(line)
+        except ValueError:
+            continue
+        if forbidden_address(a) or a.is_private or f"{a}/32" in out:
+            continue
+        out.append(f"{a}/32")
+    return out[:8]
+
+
+def effective_rules(allow: list[str]) -> list[str] | None:
+    """CIDRs plus every resolved host name; None if any name does not resolve to a usable address."""
+    cidrs, names = split_allow(allow)
+    rules = list(cidrs)
+    for n in names:
+        ips = resolve_host(n)
+        if not ips:
+            return None
+        rules += [i for i in ips if i not in rules]
+    return rules
+
+
+def refresh_dns_rules() -> int:
+    """Re-resolve host names of every managed egress subnet and sync its chain (no traffic gap). Stateless: the
+    allow-list is read back from the network label. Returns the number of subnets updated."""
+    if not FIREWALL_IMAGE:
+        return 0
+    n = 0
+    p = docker("network", "ls", "--filter", "label=novacloud.managed=true", "--filter", "label=novacloud.egress_allow",
+               "--format", "{{.Name}}")
+    for name in p.stdout.split():
+        sid = name[len("novacloud-net-"):]
+        if not name.startswith("novacloud-net-") or not firewall.ID_RE.match(sid):
+            continue
+        try:
+            raw = docker("network", "inspect", "-f", "{{index .Labels \"novacloud.egress_allow\"}}", name).stdout.strip()
+            allow = validate_egress_allow(json.loads(raw))
+            if not split_allow(allow)[1]:
+                continue  # CIDRs only: nothing to refresh
+            rules = effective_rules(allow)
+            if rules is not None and firewall.sync(docker, FIREWALL_IMAGE, sid, rules):
+                n += 1
+        except (ValueError, json.JSONDecodeError):
+            continue
+    return n
+
+
+def _refresh_loop(interval: float) -> None:
+    stop = threading.Event()
+    while not stop.wait(interval):
+        try:
+            refresh_dns_rules()
+        except Exception as e:  # noqa: BLE001 - never let the refresher die
+            print(f"dns refresh failed: {type(e).__name__}", flush=True)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -111,11 +185,15 @@ class Handler(BaseHTTPRequestHandler):
                 if n > 4096:
                     return self._send(413, {"error": "too large"})
                 body = json.loads(self.rfile.read(n) or b"{}")
-                args = build_network_args(str(body.get("subnet_id", "")), str(body.get("cidr", "")), str(body.get("gateway", "")), body.get("egress") is True)
-                name = args[-1]
                 allow = validate_egress_allow(body.get("egress_allow") or [])
+                args = build_network_args(str(body.get("subnet_id", "")), str(body.get("cidr", "")), str(body.get("gateway", "")),
+                                          body.get("egress") is True, allow)
+                name = args[-1]
                 if allow and (body.get("egress") is not True or not FIREWALL_IMAGE):
                     return self._send(400, {"error": "egress allow-list needs egress and a firewall image"})
+                rules = effective_rules(allow) if allow else []
+                if rules is None:
+                    return self._send(400, {"error": "a host name in the allow-list does not resolve to a public IPv4 address"})
                 state = network_managed(name)
                 if state is False:
                     return self._send(409, {"error": "name taken by a foreign network"})
@@ -127,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
                         return self._send(409 if overlap else 500, {"error": "address range unavailable" if overlap else "create failed"})
                 if allow:  # (re)apply the allow-list; on failure leave nothing half-configured
                     sid, cidr = str(body["subnet_id"]), str(body["cidr"])
-                    if not firewall.apply(docker, FIREWALL_IMAGE, sid, cidr, allow):
+                    if not firewall.apply(docker, FIREWALL_IMAGE, sid, cidr, rules):
                         firewall.remove(docker, FIREWALL_IMAGE, sid, cidr)
                         if created:
                             docker("network", "rm", name)
@@ -157,6 +235,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     if not TOKEN:
         raise SystemExit("RUNNER_TOKEN is required")
+    if FIREWALL_IMAGE:
+        threading.Thread(target=_refresh_loop, args=(float(os.environ.get("RUNNER_DNS_REFRESH", "300")),), daemon=True).start()
     ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("RUNNER_PORT", "8100"))), Handler).serve_forever()  # noqa: S104
 
 

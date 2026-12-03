@@ -59,3 +59,34 @@ def remove(docker, image: str, subnet_id: str, cidr: str) -> None:
             break
     docker(*base, "-F", ch)
     docker(*base, "-X", ch)
+
+
+def current_allowed(docker, image: str, subnet_id: str) -> set[str] | None:
+    """Destinations currently RETURN-ed by the chain (None if the chain does not exist)."""
+    p = docker(*helper_prefix(image), "-S", chain_name(subnet_id))
+    if p.returncode != 0:
+        return None
+    ch = chain_name(subnet_id)
+    out = set()
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if parts[:2] == ["-A", ch] and "-d" in parts and parts[-1] == "RETURN":
+            out.add(parts[parts.index("-d") + 1])
+    return out
+
+
+def sync(docker, image: str, subnet_id: str, desired: list[str]) -> bool:
+    """Make the chain allow exactly `desired` (CIDRs) without a window in which traffic is dropped:
+    missing rules are inserted before the final DROP, stale ones removed afterwards."""
+    ch = chain_name(subnet_id)
+    have = current_allowed(docker, image, subnet_id)
+    if have is None:
+        return False
+    base = helper_prefix(image)
+    want = set(validate_egress_allow(desired))
+    for cidr in sorted(want - have):
+        if docker(*base, "-I", ch, "2", "-d", cidr, "-j", "RETURN").returncode != 0:
+            return False
+    for cidr in sorted(have - want):
+        docker(*base, "-D", ch, "-d", cidr, "-j", "RETURN")
+    return True

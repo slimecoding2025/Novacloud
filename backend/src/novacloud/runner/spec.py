@@ -1,5 +1,6 @@
 """Builds docker CLI argument lists from validated templates. Pure functions; no shell is ever used."""
 import ipaddress
+import json
 import re
 
 from novacloud.compute.domain import TEMPLATES
@@ -33,7 +34,8 @@ def validate_net_ref(ref: str) -> str:
 PUBLISH_MIN, PUBLISH_MAX = 20000, 29999
 
 
-def build_network_args(subnet_id: str, cidr: str, gateway: str, egress: bool = False) -> list[str]:
+def build_network_args(subnet_id: str, cidr: str, gateway: str, egress: bool = False,
+                       allow: list[str] | None = None) -> list[str]:
     """Private IPv4 bridge. Default --internal: members reach each other but not the outside world.
     egress=True drops --internal (outbound NAT); bridges stay isolated from each other either way."""
     net = ipaddress.IPv4Network(cidr, strict=True)
@@ -41,6 +43,7 @@ def build_network_args(subnet_id: str, cidr: str, gateway: str, egress: bool = F
     if not net.is_private or gw not in net or not (8 <= net.prefixlen <= 29):
         raise ValueError("invalid subnet definition")
     return ["docker", "network", "create", "--driver", "bridge", *([] if egress else ["--internal"]), "--label", LABEL,
+            *(["--label", "novacloud.egress_allow=" + json.dumps(allow, separators=(",", ":"))] if allow else []),
             "--subnet", str(net), "--gateway", str(gw), network_name(subnet_id)]
 
 
