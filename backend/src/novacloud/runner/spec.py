@@ -42,7 +42,7 @@ def build_network_args(subnet_id: str, cidr: str, gateway: str, egress: bool = F
     gw = ipaddress.IPv4Address(gateway)
     if not net.is_private or gw not in net or not (8 <= net.prefixlen <= 29):
         raise ValueError("invalid subnet definition")
-    return ["docker", "network", "create", "--driver", "bridge", *([] if egress else ["--internal"]), "--label", LABEL,
+    return ["docker", "network", "create", "--driver", "bridge", *([] if egress else ["--internal"]), "--ipv6=false", "--label", LABEL,
             *(["--label", "novacloud.egress_allow=" + json.dumps(allow, separators=(",", ":"))] if allow else []),
             "--subnet", str(net), "--gateway", str(gw), network_name(subnet_id)]
 
@@ -69,6 +69,7 @@ def build_run_args(instance_id: str, organization_id: str, template: str,
         "docker", "run", "-d", "--name", container_name(instance_id),
         "--label", LABEL, "--label", f"novacloud.org={organization_id}",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--sysctl", "net.ipv6.conf.all.disable_ipv6=1",  # no IPv6 path around the IPv4 egress rules
         "--read-only", "--tmpfs", "/tmp", "--tmpfs", "/var/cache/nginx", "--tmpfs", "/var/run",
         "--pids-limit", "128", "--memory", f"{t.memory_mb}m", "--cpus", str(t.cpus),
         *net_args,

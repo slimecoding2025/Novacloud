@@ -67,4 +67,4 @@ Files changed, features actually implemented, commands run, test results, known 
 | 5 Monitoring and console | `/metrics` with documented sources and explicit unavailability, Grafana provisioning, React console pages | Metrics unit-tested; console type-checked only |
 | 6 CI and hardening | GitHub Actions (lint, types, tests, audits, secret/container scans), Dependabot, SECURITY.md | Pipeline green on `main`; it found and fixed a vulnerable Starlette pin |
 
-Next smallest verifiable steps: IPv6 egress rules.
+Next smallest verifiable steps: real IPv6 support (needs `ip6tables` on the Docker daemon and an IPv6-capable CI host to verify; it is deliberately disabled until then), per-organisation quotas on published ports, and Kubernetes/other runner backends.

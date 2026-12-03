@@ -134,6 +134,8 @@ for _ in $(seq 1 10); do reach "$FR" 1.0.0.1 && break; sleep 2; done
 reach "$FR" 1.0.0.1 || fail "egress subnet without allow-list cannot reach the internet"
 reach "$AL" 1.1.1.1 || fail "allow-listed destination is unreachable"
 if reach "$AL" 1.0.0.1; then fail "destination outside the allow-list was reachable"; fi
+[ "$(docker network inspect -f '{{.EnableIPv6}}' "novacloud-net-$SW")" = false ] || fail "subnet bridge must not have IPv6 enabled"
+[ "$(docker exec "novacloud-$AL" sh -c 'ip -6 addr show scope global | grep -c inet6')" = 0 ] || fail "instance has a global IPv6 address"
 reach "$DN" 1.1.1.1 || fail "host name in the allow-list was not resolved into a rule"
 if docker exec "novacloud-$DN" nc -z -w 4 8.8.8.8 53 >/dev/null 2>&1; then fail "destination outside the host-name allow-list was reachable"; fi
 for pair in "$AL:allow-e2e" "$FR:free-e2e" "$DN:dns-e2e"; do

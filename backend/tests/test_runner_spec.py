@@ -78,3 +78,12 @@ def test_published_port_binds_loopback_only_and_is_validated():
         build_run_args(ID, ID, "alpine-small", network=ID, ip="10.0.1.5", published_port=20080)
     with pytest.raises(ValueError):  # no network
         build_run_args(ID, ID, "nginx-small", published_port=20080)
+
+
+def test_ipv6_is_disabled_on_networks_and_containers():
+    from novacloud.runner.spec import build_network_args
+    for egress in (False, True):
+        assert "--ipv6=false" in build_network_args(ID, "10.0.1.0/24", "10.0.1.1", egress=egress)
+    for net in (None, ID):
+        args = build_run_args(ID, ID, "alpine-small", network=net, ip="10.0.1.5" if net else None)
+        assert args[args.index("--sysctl") + 1] == "net.ipv6.conf.all.disable_ipv6=1"
