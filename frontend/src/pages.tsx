@@ -85,7 +85,7 @@ export function Networks({ me }: { me: Me }) {
         <option value="">Parent network…</option>{data?.map(n => <option key={n.id} value={n.id}>{n.name}</option>)}</select>
       <input aria-label="subnet name" placeholder="subnet name" value={sub.name} onChange={e => setSub({ ...sub, name: e.target.value })} required />
       <input aria-label="subnet cidr" value={sub.cidr} onChange={e => setSub({ ...sub, cidr: e.target.value })} required /><label className="muted"><input type="checkbox" aria-label="allow egress" checked={sub.egress} onChange={e => setSub({ ...sub, egress: e.target.checked })} /> allow outbound</label>
-      {sub.egress && <input aria-label="allowed destinations" placeholder="allowed destination CIDRs, comma separated (empty = any)" value={sub.allow} onChange={e => setSub({ ...sub, allow: e.target.value })} />}
+      {sub.egress && <input aria-label="allowed destinations" placeholder="allowed destinations: IPv4 CIDRs or host names, comma separated (empty = any)" value={sub.allow} onChange={e => setSub({ ...sub, allow: e.target.value })} />}
       <button>Add subnet</button></form>}
     {msg && <p className="error" role="alert">{msg}</p>}
     <State loading={loading} error={error} empty={data?.length === 0} />

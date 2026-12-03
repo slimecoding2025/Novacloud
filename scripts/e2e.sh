@@ -123,18 +123,24 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -H "X-CSRF-Token: $CSRF"
 [ "$code" -ge 400 ] || fail "metadata address must not be allow-listable"
 mka() { req -X POST "$API/api/v1/instances" -H 'Content-Type: application/json' -H "Idempotency-Key: e2e-$1" \
   -d "{\"name\":\"$1\",\"template\":\"alpine-small\",\"network_id\":\"$NET3\",\"subnet_id\":\"$2\"}" | jq -r .instance.id; }
-AL=$(mka allow-e2e "$SW"); FR=$(mka free-e2e "$SF")
-wait_state "$AL" running; wait_state "$FR" running
+SD=$(req -X POST "$API/api/v1/networks/$NET3/subnets" -H 'Content-Type: application/json' -d '{"name":"sub-dns","cidr":"10.79.4.0/24","egress":true,"egress_allow":["one.one.one.one"]}' | jq -r .id)
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -H "X-CSRF-Token: $CSRF" -X POST "$API/api/v1/networks/$NET3/subnets" -H 'Content-Type: application/json' \
+  -d '{"name":"sub-nx","cidr":"10.79.5.0/24","egress":true,"egress_allow":["does-not-exist.invalid"]}')
+[ "$code" -ge 400 ] || fail "an unresolvable host name must be refused"
+AL=$(mka allow-e2e "$SW"); FR=$(mka free-e2e "$SF"); DN=$(mka dns-e2e "$SD")
+wait_state "$AL" running; wait_state "$FR" running; wait_state "$DN" running
 reach() { docker exec "novacloud-$1" nc -z -w 4 "$2" 80 >/dev/null 2>&1; }
 for _ in $(seq 1 10); do reach "$FR" 1.0.0.1 && break; sleep 2; done
 reach "$FR" 1.0.0.1 || fail "egress subnet without allow-list cannot reach the internet"
 reach "$AL" 1.1.1.1 || fail "allow-listed destination is unreachable"
 if reach "$AL" 1.0.0.1; then fail "destination outside the allow-list was reachable"; fi
-for pair in "$AL:allow-e2e" "$FR:free-e2e"; do
+reach "$DN" 1.1.1.1 || fail "host name in the allow-list was not resolved into a rule"
+if docker exec "novacloud-$DN" nc -z -w 4 8.8.8.8 53 >/dev/null 2>&1; then fail "destination outside the host-name allow-list was reachable"; fi
+for pair in "$AL:allow-e2e" "$FR:free-e2e" "$DN:dns-e2e"; do
   req -X DELETE "$API/api/v1/instances/${pair%%:*}?confirm_name=${pair#*:}" -H "Idempotency-Key: e2e-del-${pair#*:}" >/dev/null
 done
-wait_state "$AL" deleted; wait_state "$FR" deleted
-for sid in "$SW" "$SF"; do for _ in $(seq 1 15); do
+wait_state "$AL" deleted; wait_state "$FR" deleted; wait_state "$DN" deleted
+for sid in "$SW" "$SF" "$SD"; do for _ in $(seq 1 15); do
   [ "$(curl -s -o /dev/null -w '%{http_code}' -b "$JAR" -H "X-CSRF-Token: $CSRF" -X DELETE "$API/api/v1/networks/$NET3/subnets/$sid")" = 204 ] && break; sleep 1; done; done
 req -X DELETE "$API/api/v1/networks/$NET3" >/dev/null
 if sudo iptables -S 2>/dev/null | grep -q "NOVA-"; then fail "firewall chain left behind after subnet deletion"; fi
