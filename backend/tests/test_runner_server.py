@@ -23,6 +23,7 @@ class FakeDocker:
         self.overlap = False
         self.calls: list[tuple] = []
         self.jumps = 0
+        self.dns: dict[str, list[str]] = {}
         self.chains: dict[str, list[str]] = {}
         self.labels: dict[str, str] = {}
 
@@ -61,6 +62,9 @@ class FakeDocker:
             if sub == "rm":
                 self.networks.pop(name, None)
                 return ok()
+        if cmd == "run" and "--rm" in args and "python" in args:  # DNS helper: prints the A records, fails if none
+            ips = self.dns.get(args[-1])
+            return ok("\n".join(ips)) if ips else bad
         if cmd == "run" and "--rm" in args:  # firewall helper container: a tiny iptables model
             t = list(args[args.index("iptables") + 3:])
             op, chain = t[0], (t[1] if len(t) > 1 else "")
@@ -248,14 +252,9 @@ def test_allowlist_is_validated_and_needs_egress(runner, monkeypatch):
 
 def test_hostname_allowlist_resolves_filters_and_refreshes(runner, monkeypatch):
     monkeypatch.setattr(server, "FIREWALL_IMAGE", "novacloud-runner:local")
-    answers = {"api.example.com": ["93.184.216.34", "10.0.0.5", "169.254.169.254", "127.0.0.1"]}
-    def getaddrinfo(n, *a, **k):
-        if n not in answers:
-            raise OSError("no such host")
-        return [(2, 1, 6, "", (ip, 0)) for ip in answers[n]]
-    import types
-    monkeypatch.setattr(server, "socket", types.SimpleNamespace(getaddrinfo=getaddrinfo, AF_INET=2, SOCK_STREAM=1))
     call, fake = runner
+    answers = fake.dns
+    answers["api.example.com"] = ["93.184.216.34", "10.0.0.5", "169.254.169.254", "127.0.0.1"]
     body = {"subnet_id": SUB, "cidr": "10.0.1.0/24", "gateway": "10.0.1.1", "egress": True,
             "egress_allow": ["API.example.com.", "1.1.1.1/32"]}
     assert call("POST", "/v1/networks", body)[0] == 200

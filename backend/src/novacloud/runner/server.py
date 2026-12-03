@@ -3,13 +3,12 @@
 Run:  RUNNER_TOKEN=... python -m novacloud.runner.server
 """
 import hmac
-import json
-import threading
-import socket
 import ipaddress
+import json
 import os
 import re
 import subprocess
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from novacloud.core.netpolicy import forbidden_address, split_allow, validate_egress_allow
@@ -47,16 +46,26 @@ def network_managed(name: str) -> bool | None:
     return p.stdout.strip() == "true"
 
 
+RESOLVER_CODE = ("import socket,sys\n"
+                 "for i in socket.getaddrinfo(sys.argv[1], None, socket.AF_INET, socket.SOCK_STREAM): print(i[4][0])")
+
+
 def resolve_host(name: str) -> list[str]:
-    """IPv4 A records of `name` as /32 CIDRs. Answers that point at the host, link-local/metadata, multicast or any
-    private range are dropped: a hostile or rebinding DNS answer must never open internal addresses."""
-    try:
-        infos = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)
-    except OSError:
+    """IPv4 A records of `name` as /32 CIDRs. The runner itself sits on an internal network without DNS, so the lookup
+    runs in a short-lived helper container (the runner image, default bridge, no capabilities, read-only).
+    Answers pointing at the host, link-local/metadata, multicast or any private range are dropped: a hostile or
+    rebinding DNS answer must never open internal addresses."""
+    if not FIREWALL_IMAGE or not validate_egress_allow([name]) == [name]:
         return []
+    p = docker("run", "--rm", "--network", "bridge", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
+               "--user", "65534", "--memory", "64m", "--pids-limit", "32", "--label", "novacloud.helper=true",
+               FIREWALL_IMAGE, "python", "-c", RESOLVER_CODE, name)
     out: list[str] = []
-    for info in infos:
-        a = ipaddress.IPv4Address(info[4][0])
+    for line in p.stdout.split() if p.returncode == 0 else []:
+        try:
+            a = ipaddress.IPv4Address(line)
+        except ValueError:
+            continue
         if forbidden_address(a) or a.is_private or f"{a}/32" in out:
             continue
         out.append(f"{a}/32")
